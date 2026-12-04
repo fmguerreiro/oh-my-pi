@@ -95,6 +95,49 @@ describe("Mnemopi facade", () => {
 		}
 	});
 
+	it("recalls consolidated coding-agent transcripts as dated history, not facts or instructions", async () => {
+		const memory = new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false });
+		try {
+			const retainOptions = {
+				timestamp: new Date(Date.now() - 20 * 60 * 60 * 1000),
+				extract: false,
+				extractEntities: false,
+			};
+			memory.remember("No canary rehearsal is running. I never started the second canary rehearsal.", {
+				...retainOptions,
+				source: "coding-agent-transcript",
+			});
+			memory.remember("The otter workshop is online. You always review the otter checklist.", {
+				...retainOptions,
+				source: "operator-note",
+			});
+			const consolidationDate = new Date().toISOString().slice(0, 10);
+			expect(memory.sleep().items_consolidated).toBe(2);
+
+			const recallOptions = { includeFacts: true, includeWorking: false };
+			const results = await memory.recallEnhanced("canary rehearsal", 10, recallOptions);
+			expect(results.filter(result => result.tier === "fact")).toEqual([]);
+			const history = await memory.recallEnhanced("canary rehearsal", 10, {
+				...recallOptions,
+				fromDate: consolidationDate,
+			});
+			expect(history).toContainEqual(
+				expect.objectContaining({
+					tier: "episodic",
+					content: expect.stringContaining("No canary rehearsal is running"),
+				}),
+			);
+
+			const notes = await memory.recallEnhanced("otter workshop", 10, recallOptions);
+			expect(notes).toContainEqual(expect.objectContaining({ tier: "fact", predicate: "is", content: "online" }));
+			expect(memory.conn.query("SELECT instruction FROM memoria_instructions WHERE active = 1").all()).toEqual([
+				{ instruction: "always review the otter checklist" },
+			]);
+		} finally {
+			memory.close();
+		}
+	});
+
 	it("accepts an already-open Database handle for memory, annotations, and episodic graph writes", () => {
 		const previousProactiveLinking = process.env.MNEMOPI_PROACTIVE_LINKING;
 		process.env.MNEMOPI_PROACTIVE_LINKING = "1";
