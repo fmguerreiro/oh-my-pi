@@ -13,7 +13,11 @@ import {
 	unregisterOAuthProvider,
 	unregisterOAuthProviders,
 } from "@oh-my-pi/pi-ai/oauth";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
+import type {
+	ExternalLoginProviderInterface,
+	OAuthCredentials,
+	OAuthLoginCallbacks,
+} from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
@@ -61,7 +65,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
-import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isBunTestRuntime, logger, untilAborted, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import { redactUrlForLog } from "../mcp/json-rpc";
@@ -168,6 +172,15 @@ setCodexAttestationProvider(generateCodexAttestation);
 const MODEL_CACHE_REWRITE_LOG_THRESHOLD = 5;
 /** Minimum spacing of {@link ModelRegistry.retryUnavailableDiscovery} passes. */
 const DISCOVERY_RETRY_INTERVAL_MS = 60_000;
+/** Key lookups reuse a successful external-login status check this long, so they don't spawn the status CLI per request. */
+const EXTERNAL_LOGIN_STATUS_TTL_MS = 60_000;
+
+interface ExternalLoginCheck {
+	registration: ExternalLoginProviderInterface;
+	promise: Promise<boolean>;
+	settledAt?: number;
+}
+
 /** `scheme://user:pass@` in free text (e.g. a fetch error echoing the request URL). */
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze(
@@ -493,6 +506,8 @@ export class ModelRegistry {
 	 * absent means "no check has run yet" and counts as unauthenticated.
 	 */
 	#externalLoginStatus: Map<string, boolean> = new Map();
+	/** Latest status-command run per external-login provider, shared by concurrent callers and reused within the TTL. */
+	#externalLoginChecks: Map<string, ExternalLoginCheck> = new Map();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
 	/**
 	 * Local providers registered without a models.yml entry (ollama, llama.cpp,
@@ -1188,7 +1203,7 @@ export class ModelRegistry {
 		options?: ModelRegistryRefreshOptions,
 	): Promise<void> {
 		if (this.#owner) {
-			if (this.#externalLoginProviders.has(providerId)) await this.#refreshExternalLoginStatus(providerId);
+			if (this.#externalLoginProviders.has(providerId)) await this.#checkExternalLoginStatus(providerId);
 			return this.#owner.refreshProvider(providerId, strategy, options);
 		}
 		// Hover / auto-refresh uses `"online"` for a live catalog. Only F5 (and
@@ -1196,7 +1211,7 @@ export class ModelRegistry {
 		// `!command` keys and headers for this provider.
 		this.#reloadStaticModelsForRefresh(options, providerId);
 		if (this.#externalLoginProviders.has(providerId)) {
-			await this.#refreshExternalLoginStatus(providerId);
+			await this.#checkExternalLoginStatus(providerId);
 		}
 		for (const selector of this.#suppressedSelectors.keys()) {
 			if (selector.startsWith(`${providerId}/`)) {
@@ -1389,14 +1404,54 @@ export class ModelRegistry {
 		return patched;
 	}
 
-	async #refreshExternalLoginStatus(provider: string, signal?: AbortSignal): Promise<boolean> {
+	/** `reuse` takes an in-flight or recent successful check; failures are never reused, so an outside login shows up on the next lookup. */
+	async #checkExternalLoginStatus(
+		provider: string,
+		options?: { reuse?: boolean; signal?: AbortSignal },
+	): Promise<boolean> {
+		if (options?.signal?.aborted) return false;
 		const registration = getExternalLoginProvider(provider);
 		if (!registration || !this.#externalLoginProviders.has(provider)) return false;
-		const authenticated = await checkExternalLoginStatus(provider, { signal });
-		if (getExternalLoginProvider(provider) === registration && this.#externalLoginProviders.has(provider)) {
-			this.#externalLoginStatus.set(provider, authenticated);
-		}
-		return authenticated;
+		const cached = this.#externalLoginChecks.get(provider);
+		const check =
+			options?.reuse &&
+			cached?.registration === registration &&
+			(cached.settledAt === undefined || Date.now() - cached.settledAt < EXTERNAL_LOGIN_STATUS_TTL_MS)
+				? cached
+				: this.#startExternalLoginCheck(provider, registration);
+		// The shared run never rejects; an abort only stops this caller from waiting on it.
+		return untilAborted(options?.signal, check.promise).catch(() => false);
+	}
+
+	#startExternalLoginCheck(provider: string, registration: ExternalLoginProviderInterface): ExternalLoginCheck {
+		const check: ExternalLoginCheck = {
+			registration,
+			promise: checkExternalLoginStatus(provider).then(authenticated => {
+				check.settledAt = Date.now();
+				// Only the newest check for the current registration may publish its result.
+				if (
+					this.#externalLoginChecks.get(provider) === check &&
+					getExternalLoginProvider(provider) === registration
+				) {
+					this.#externalLoginStatus.set(provider, authenticated);
+					if (!authenticated) this.#externalLoginChecks.delete(provider);
+				}
+				return authenticated;
+			}),
+		};
+		this.#externalLoginChecks.set(provider, check);
+		return check;
+	}
+
+	async #externalLoginApiKey(
+		provider: string,
+		options?: { forceRefresh?: boolean; signal?: AbortSignal },
+	): Promise<string | undefined> {
+		const authenticated = await this.#checkExternalLoginStatus(provider, {
+			reuse: !options?.forceRefresh,
+			signal: options?.signal,
+		});
+		return authenticated ? EXTERNAL_LOGIN_SENTINEL : undefined;
 	}
 
 	/**
@@ -1409,7 +1464,7 @@ export class ModelRegistry {
 	 * `online-if-uncached` strategy fetches at most once per cache TTL (24 h).
 	 */
 	async refreshRuntimeProviders(strategy: ModelRefreshStrategy = "online-if-uncached"): Promise<void> {
-		await Promise.all([...this.#externalLoginProviders].map(provider => this.#refreshExternalLoginStatus(provider)));
+		await Promise.all([...this.#externalLoginProviders].map(provider => this.#checkExternalLoginStatus(provider)));
 		if (this.#owner) return this.#owner.refreshRuntimeProviders(strategy);
 		if (this.#runtimeModelManagers.size === 0) {
 			return;
@@ -4172,6 +4227,9 @@ export class ModelRegistry {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
 		if (this.#isProviderDisabled(model.provider)) return undefined;
+		if (this.#externalLoginProviders.has(model.provider)) {
+			return this.#externalLoginApiKey(model.provider, options);
+		}
 		if (this.#isKeylessProvider(model.provider)) {
 			return kNoAuth;
 		}
@@ -4236,8 +4294,8 @@ export class ModelRegistry {
 		if (options?.forceRefresh) this.#invalidateProviderCommandConfigs(provider);
 		if (this.#externalLoginProviders.has(provider)) {
 			// A stale config.apiKey placeholder must never override external status.
-			const authenticated = await this.#refreshExternalLoginStatus(provider, options?.signal);
-			return authenticated ? { apiKey: EXTERNAL_LOGIN_SENTINEL } : undefined;
+			const apiKey = await this.#externalLoginApiKey(provider, options);
+			return apiKey ? { apiKey } : undefined;
 		}
 		if (this.#isKeylessProvider(provider)) {
 			return { apiKey: kNoAuth };
@@ -4277,8 +4335,7 @@ export class ModelRegistry {
 
 	async #peekApiKeyForProvider(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		if (this.#externalLoginProviders.has(provider)) {
-			const authenticated = await this.#refreshExternalLoginStatus(provider);
-			return authenticated ? EXTERNAL_LOGIN_SENTINEL : undefined;
+			return this.#externalLoginApiKey(provider);
 		}
 		if (this.#keylessProviders.has(provider) && this.authStorage.keys.source(provider) === undefined) {
 			return kNoAuth;
@@ -4322,6 +4379,7 @@ export class ModelRegistry {
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
 		this.#externalLoginProviders.delete(providerName);
 		this.#externalLoginStatus.delete(providerName);
+		this.#externalLoginChecks.delete(providerName);
 		if (this.#owner) return;
 		this.authStorage.keys.removeConfig(providerName);
 		this.authStorage.usage.removeProvider(providerName);
