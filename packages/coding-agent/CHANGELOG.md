@@ -12,6 +12,7 @@
 - Startup update notices keep showing available release notes when some newer releases have no listed changes.
 - Agents now verify prose edits against meaning and required details instead of unrelated smoke runs, while behavioral changes still require runtime verification.
 - Models from an `externalLogin` provider are usable once its status command reports a login: subagents pinned to them no longer fall back to the parent model, and title generation, routing hints and memory no longer skip them. Repeated credential checks reuse one status run for a minute instead of spawning the CLI per request.
+- `--model provider/id:level` now works for models an extension registers, such as `claude-bridge/claude-haiku-5-5:low`; a thinking suffix no longer makes startup report the model as not found before extensions load.
 ## [18.13.2] - 2026-10-27
 - Added a coloured extension status variant to `omp gallery --segment status` ([#19727](https://github.com/can1357/oh-my-pi/pull/19727) by [@robfeldmann](https://github.com/robfeldmann))
 - Extensions can identify which eval cell or kernel-defined tool dispatched a nested tool: `tool_call` and `tool_result` now include an optional `parentToolCallId` ([#19823](https://github.com/can1357/oh-my-pi/pull/19823) by [@baekjosh](https://github.com/baekjosh)).

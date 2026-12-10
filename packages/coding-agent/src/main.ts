@@ -50,7 +50,11 @@ import { getLatestRelease, isSourceCheckout } from "./cli/update-cli";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { ModelRegistry } from "./config/model-registry";
-import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import {
+	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	splitThinkingSuffix,
+} from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
@@ -1572,9 +1576,13 @@ export async function buildSessionOptions(
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = parsed.model;
 		} else if (resolved.error) {
+			// Only a colon that isn't a thinking suffix marks the selector as malformed rather than not-yet-registered.
+			const hasNonThinkingColon = splitThinkingSuffix(parsed.model, -1, MAX_THINKING_SUFFIX_OPTIONS).base.includes(
+				":",
+			);
 			if (
 				parsed.provider &&
-				!parsed.model.includes(":") &&
+				!hasNonThinkingColon &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
@@ -1583,10 +1591,7 @@ export async function buildSessionOptions(
 				options.modelPattern = parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
 					? parsed.model
 					: `${parsed.provider}/${parsed.model}`;
-			} else if (
-				!parsed.provider &&
-				((resolved.configuredPatterns?.length ?? 0) > 0 || !parsed.model.includes(":"))
-			) {
+			} else if (!parsed.provider && ((resolved.configuredPatterns?.length ?? 0) > 0 || !hasNonThinkingColon)) {
 				// Model not found in built-in registry — defer resolution to after extensions load
 				// (extensions may register additional providers/models via registerProvider)
 				options.modelPattern = parsed.model;
