@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep consolidated coding-agent conversations searchable as dated history without turning their summaries into standalone facts or instructions.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

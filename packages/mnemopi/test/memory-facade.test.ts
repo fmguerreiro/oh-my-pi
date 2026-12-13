@@ -64,6 +64,48 @@ describe("Mnemopi facade", () => {
 		expect(db.query("SELECT id FROM gists WHERE memory_id = ?").get(id)).toEqual({ id: `gist_${id}` });
 	});
 
+	it.each([false, true])("keeps consolidated transcripts as dated history (notes first: %s)", async notesFirst => {
+		using memory = owned(new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false }));
+		const transcript = {
+			content: "No canary rehearsal is running. You always check the canary checklist.",
+			source: "coding-agent-transcript",
+		};
+		const note = {
+			content: "The otter workshop is online. You always review the otter checklist.",
+			source: "operator-note",
+		};
+		const entries = notesFirst ? [note, transcript] : [transcript, note];
+		const timestamp = Date.now() - 20 * 60 * 60 * 1000;
+		for (const [index, { content, source }] of entries.entries()) {
+			memory.remember(content, {
+				source,
+				timestamp: new Date(timestamp + index * 1000),
+				extract: false,
+				extractEntities: false,
+			});
+		}
+
+		const consolidationDate = new Date().toISOString().slice(0, 10);
+		expect(memory.sleep().items_consolidated).toBe(2);
+		expect(memory.sleep().status).toBe("no_op");
+		const options = { includeFacts: true, includeWorking: false };
+		const results = await memory.recallEnhanced("canary rehearsal", 10, options);
+		expect(results.filter(result => result.tier === "fact")).toEqual([]);
+		const history = await memory.recallEnhanced("canary rehearsal", 10, { ...options, fromDate: consolidationDate });
+		expect(history).toContainEqual(
+			expect.objectContaining({
+				tier: "episodic",
+				content: expect.stringContaining("No canary rehearsal is running"),
+			}),
+		);
+
+		const notes = await memory.recallEnhanced("otter workshop", 10, options);
+		expect(notes).toContainEqual(expect.objectContaining({ tier: "fact", predicate: "is", content: "online" }));
+		expect(memory.conn.query("SELECT instruction FROM memoria_instructions WHERE active = 1").all()).toEqual([
+			{ instruction: "always review the otter checklist" },
+		]);
+	});
+
 	it("persists duplicate batch content under distinct ids", () => {
 		using memory = owned(new Mnemopi({ dbPath: ":memory:" }));
 		const item = { content: "Same batch content" };

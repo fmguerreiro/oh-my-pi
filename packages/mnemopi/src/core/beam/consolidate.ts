@@ -29,6 +29,7 @@ type ConsolidateOptions = {
 	validUntil?: string | null;
 	scope?: string;
 	veracity?: string | null;
+	extractFacts?: boolean;
 };
 
 const CONTAMINATED_VERACITY: Record<string, true> = {
@@ -489,18 +490,12 @@ function timelineDate(description: string): string | null {
 	return /\b\d{4}-\d{2}-\d{2}\b/.exec(description)?.[0] ?? null;
 }
 
-/**
- * Populate the episodic graph (gists, facts, edges) for a freshly consolidated
- * memory. The graph backs Polyphonic Recall's `graph` voice, which relies on
- * `findGistsByParticipant`, `findFactsBySubject`, and `findRelatedMemories`.
- *
- * Best-effort: failures (closed DB, missing optional tables) MUST NOT roll back
- * the consolidation that already wrote the episodic row, so any throw here is
- * swallowed. Unlike the proactive-link path in `store.ts` this is unconditional
- * — consolidation is the explicit "settle and compress" step where the graph
- * is supposed to gain edges.
- */
-function ingestIntoEpisodicGraph(beam: BeamMemoryState, memoryId: string, summary: string): void {
+function ingestIntoEpisodicGraph(
+	beam: BeamMemoryState,
+	memoryId: string,
+	summary: string,
+	extractFacts: boolean,
+): void {
 	try {
 		const graph =
 			beam.episodicGraph instanceof EpisodicGraph
@@ -509,7 +504,7 @@ function ingestIntoEpisodicGraph(beam: BeamMemoryState, memoryId: string, summar
 		graph.ingestMemory(summary, memoryId, {
 			sessionId: sourceSession(beam),
 			linkExisting: true,
-			extractEntities: true,
+			extractEntities: extractFacts,
 		});
 	} catch {
 		// Graph enrichment is best-effort and never blocks consolidation.
@@ -553,8 +548,9 @@ export function consolidateToEpisodic(
 			timestamp,
 		],
 	);
-	extractAndStoreFacts(beam, summary, 0, memoryId);
-	ingestIntoEpisodicGraph(beam, memoryId, summary);
+	const extractFacts = options.extractFacts ?? true;
+	if (extractFacts) extractAndStoreFacts(beam, summary, 0, memoryId);
+	ingestIntoEpisodicGraph(beam, memoryId, summary, extractFacts);
 	scheduleEmbedding(beam, [{ memoryId, content: summary }]);
 	emitEvent(beam, "MEMORY_CONSOLIDATED", memoryId, summary, source, importance, {
 		summary_of: [...sourceWmIds],
@@ -1154,6 +1150,7 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 					scope,
 					validUntil,
 					veracity: aggregateEpisodicVeracity(chunk.items.map(item => rowValue(item, "veracity") ?? "unknown")),
+					extractFacts: source !== "coding-agent-transcript",
 					metadata,
 				});
 			}
