@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ManagedChild, ModuleClient, ModuleContext, ModuleTunnel } from "../src/daemon/module";
-import { INFER_EMBED_TIMEOUT_MS, INFER_INITIALIZATION_TIMEOUT_MS, inferModule } from "../src/daemon/modules/infer";
+import { INFER_EMBED_INIT_TIMEOUT_MS, INFER_EMBED_TIMEOUT_MS, inferModule } from "../src/daemon/modules/infer";
 import { GLOBAL_SCOPE } from "../src/daemon/protocol";
 
 const client: ModuleClient = { connectionId: "test", pid: 1, build: "test" };
@@ -20,6 +20,7 @@ async function harness() {
 				pid: children.length + 1,
 				write: () => true,
 				drained: async () => {},
+				closeInput: () => {},
 				onStdout: () => {},
 				onStderr: () => {},
 				exited,
@@ -92,7 +93,7 @@ describe("issue #7352: wedged embedding workers", () => {
 		h.send("init", "load");
 		vi.advanceTimersByTime(INFER_EMBED_TIMEOUT_MS);
 		expect(h.children[0].killed).toEqual([]);
-		vi.advanceTimersByTime(INFER_INITIALIZATION_TIMEOUT_MS - INFER_EMBED_TIMEOUT_MS);
+		vi.advanceTimersByTime(INFER_EMBED_INIT_TIMEOUT_MS - INFER_EMBED_TIMEOUT_MS);
 		expect(h.children[0].killed).toEqual(["SIGKILL"]);
 		expect(h.replies).toEqual([{ type: "error", id: "load", error: "embed request timed out" }]);
 		await h.unit.stop("test complete");
@@ -104,7 +105,7 @@ describe("issue #7352: wedged embedding workers", () => {
 		h.send("init", "load");
 		h.close();
 		expect(h.unit.busy()).toBe(false);
-		vi.advanceTimersByTime(INFER_INITIALIZATION_TIMEOUT_MS);
+		vi.advanceTimersByTime(INFER_EMBED_INIT_TIMEOUT_MS);
 		expect(h.children[0].killed).toEqual(["SIGKILL"]);
 		expect(h.replies).toEqual([]);
 		await h.unit.stop("test complete");
@@ -115,7 +116,7 @@ describe("issue #7352: wedged embedding workers", () => {
 		const stalled = await harness();
 		const other = await harness();
 		stalled.send("init", "load");
-		vi.advanceTimersByTime(INFER_INITIALIZATION_TIMEOUT_MS);
+		vi.advanceTimersByTime(INFER_EMBED_INIT_TIMEOUT_MS);
 		expect(stalled.children[0].killed).toEqual(["SIGKILL"]);
 		expect(other.children[0].killed).toEqual([]);
 		await stalled.unit.stop("test complete");

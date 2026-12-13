@@ -1,6 +1,5 @@
 import * as path from "node:path";
 import type { BunFile } from "bun";
-import { previewLine, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { getLastChangelogVersionPath, isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { Lexer } from "@oh-my-pi/pi-utils/marked";
 import bundledChangelogPath from "../../CHANGELOG.md" with { type: "file" };
@@ -9,6 +8,7 @@ import type { SettingValueOf } from "../config/registry";
 
 import type { cfgStartupChangelogMode } from "../modes/settings";
 import { withTimeoutSignal } from "./fetch-timeout";
+import { previewLine, TRUNCATE_LENGTHS } from "./render-utils";
 
 export interface ChangelogEntry {
 	major: number;
@@ -59,6 +59,12 @@ export interface RenderedChangelog {
 	truncated: boolean;
 }
 
+/** One `###` category of release notes: its top-level list items as Markdown, newest release first. */
+export interface ChangelogGroup {
+	name: string;
+	items: string[];
+}
+
 /** Automatic startup changelog decision, including whether the marker should advance. */
 export interface StartupChangelogSelection {
 	markdown: string | undefined;
@@ -67,8 +73,8 @@ export interface StartupChangelogSelection {
 	selectedEntries: number;
 	totalUnseenEntries: number;
 	latestVersion: string | undefined;
-	changeCount: number;
-	categoryCounts: Record<string, number>;
+	/** The selected releases' notes by category, in release-notes order (see {@link groupChangelogEntries}). */
+	groups: ChangelogGroup[];
 }
 
 const CHANGELOG_CATEGORY_ORDER = [
@@ -89,24 +95,29 @@ function emptyStartupSelection(persistCurrentVersion: boolean): StartupChangelog
 		selectedEntries: 0,
 		totalUnseenEntries: 0,
 		latestVersion: undefined,
-		changeCount: 0,
-		categoryCounts: {},
+		groups: [],
 	};
 }
 
 /** Bucket for release bullets written above any `###` category heading, so the breakdown never loses them. */
 const UNCATEGORIZED_CHANGELOG_CATEGORY = "Other";
 
-function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
-	changeCount: number;
-	categoryCounts: Record<string, number>;
-} {
-	const categoryCounts: Record<string, number> = {};
-	let changeCount = 0;
+/** Sort rank of a category: its place in {@link CHANGELOG_CATEGORY_ORDER}, unknown ones after every known one. */
+function categoryRank(category: string): number {
+	const rank = (CHANGELOG_CATEGORY_ORDER as readonly string[]).indexOf(category);
+	return rank < 0 ? CHANGELOG_CATEGORY_ORDER.length : rank;
+}
 
+/**
+ * The notes of `entries` (newest first) by category: the top-level list items the renderer shows under each `###`
+ * heading, bullets above any heading under `Other`. Known categories come in {@link CHANGELOG_CATEGORY_ORDER}, the
+ * rest after them by name.
+ */
+export function groupChangelogEntries(entries: readonly ChangelogEntry[]): ChangelogGroup[] {
+	const groups = new Map<string, string[]>();
 	for (const entry of entries) {
 		let category = UNCATEGORIZED_CHANGELOG_CATEGORY;
-		// Count what the renderer shows: top-level list items per `###` section, straight
+		// Group what the renderer shows: top-level list items per `###` section, straight
 		// from the shared lexer. There is no parallel list grammar left here to drift.
 		for (const token of Lexer.lex(entry.content)) {
 			if (token.type === "heading" && token.depth === 3) {
@@ -118,24 +129,20 @@ function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
 			for (const item of token.items) {
 				// A bare marker renders an empty item; it announces no change.
 				if (!item.task && item.text.trim() === "") continue;
-				categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
-				changeCount++;
+				let items = groups.get(category);
+				if (!items) groups.set(category, (items = []));
+				items.push(item.raw.trim());
 			}
 		}
 	}
-
-	return { changeCount, categoryCounts };
+	return [...groups]
+		.sort(([a], [b]) => categoryRank(a) - categoryRank(b) || (a < b ? -1 : a > b ? 1 : 0))
+		.map(([name, items]) => ({ name, items }));
 }
 
-function formatCategoryBreakdown(categoryCounts: Record<string, number>): string {
-	const orderedCategories = [
-		...CHANGELOG_CATEGORY_ORDER.filter(category => categoryCounts[category]),
-		...Object.keys(categoryCounts)
-			.filter(category => !(CHANGELOG_CATEGORY_ORDER as readonly string[]).includes(category))
-			.sort(),
-	];
-	return orderedCategories
-		.map(category => `${categoryCounts[category]} ${sanitizeText(categoryLabel(category, categoryCounts[category]))}`)
+function formatCategoryBreakdown(groups: readonly ChangelogGroup[]): string {
+	return groups
+		.map(group => `${group.items.length} ${sanitizeText(categoryLabel(group.name, group.items.length))}`)
 		.join(" · ");
 }
 
@@ -154,7 +161,7 @@ export function formatStartupChangelogSummary(selection: StartupChangelogSelecti
 	}
 
 	const releaseCount = selection.selectedEntries;
-	const changeCount = selection.changeCount;
+	const changeCount = selection.groups.reduce((count, group) => count + group.items.length, 0);
 	const releaseWord = releaseCount === 1 ? "release" : "releases";
 	const changeWord = changeCount === 1 ? "change" : "changes";
 	const firstLine =
@@ -162,7 +169,7 @@ export function formatStartupChangelogSummary(selection: StartupChangelogSelecti
 			? `Updated to v${latestVersion} · ${changeCount} ${changeWord} in 1 release`
 			: `Updated to v${latestVersion} · ${changeCount} ${changeWord} across ${releaseCount} ${releaseWord}`;
 
-	const breakdown = formatCategoryBreakdown(selection.categoryCounts);
+	const breakdown = formatCategoryBreakdown(selection.groups);
 	const omittedReleases = selection.totalUnseenEntries - selection.selectedEntries;
 	const detailHint =
 		omittedReleases > 0
@@ -265,10 +272,10 @@ export async function fetchAvailableReleaseNotes(
 		);
 		if (!entries.some(entry => `${entry.major}.${entry.minor}.${entry.patch}` === latestVersion)) return undefined;
 
-		const releasesWithChanges: { entry: ChangelogEntry; categoryCounts: Record<string, number> }[] = [];
+		const releasesWithChanges: { entry: ChangelogEntry; groups: ChangelogGroup[] }[] = [];
 		for (const entry of entries) {
-			const { changeCount, categoryCounts } = summarizeChangelogEntries([entry]);
-			if (changeCount > 0) releasesWithChanges.push({ entry, categoryCounts });
+			const groups = groupChangelogEntries([entry]);
+			if (groups.length > 0) releasesWithChanges.push({ entry, groups });
 		}
 		if (releasesWithChanges.length === 0) return undefined;
 
@@ -277,9 +284,9 @@ export async function fetchAvailableReleaseNotes(
 		const omittedReleases = releasesWithChanges.length - RECENT_CHANGELOG_ENTRY_LIMIT;
 		if (omittedReleases > 0)
 			lines.push(`+${omittedReleases} earlier ${omittedReleases === 1 ? "release" : "releases"}`);
-		for (const { entry, categoryCounts } of releasesWithChanges.slice(0, RECENT_CHANGELOG_ENTRY_LIMIT).reverse()) {
+		for (const { entry, groups } of releasesWithChanges.slice(0, RECENT_CHANGELOG_ENTRY_LIMIT).reverse()) {
 			const version = `${entry.major}.${entry.minor}.${entry.patch}`;
-			lines.push(`v${version} · ${formatCategoryBreakdown(categoryCounts)}`);
+			lines.push(`v${version} · ${formatCategoryBreakdown(groups)}`);
 			let shown = 0;
 			for (const token of Lexer.lex(entry.content)) {
 				if (token.type !== "list") continue;
@@ -458,7 +465,6 @@ function selectStartupChangelogEntries(
 		maxBytes: STARTUP_CHANGELOG_MAX_BYTES,
 		truncationHint: STARTUP_CHANGELOG_FULL_HINT,
 	});
-	const summary = summarizeChangelogEntries(newEntries);
 	const latestEntry = newEntries[0];
 	return {
 		markdown: rendered.markdown,
@@ -467,7 +473,7 @@ function selectStartupChangelogEntries(
 		selectedEntries: newEntries.length,
 		totalUnseenEntries,
 		latestVersion: latestEntry ? `${latestEntry.major}.${latestEntry.minor}.${latestEntry.patch}` : undefined,
-		...summary,
+		groups: groupChangelogEntries(newEntries),
 	};
 }
 
